@@ -1,13 +1,10 @@
-
 package br.com.vet.faturamento.application.gateway;
 
 public interface AgendamentoGateway {
 
-    void validarInicioAtendimento(
-            Long agendamentoId,
-            Long animalId,
-            Long veterinarioId
-    );
-
-    void alterarStatus(Long agendamentoId, String novoStatus);
+    /**
+     * Finaliza o agendamento vinculado ao atendimento pago, levando-o para
+     * CONCLUIDO (RF20/RN14). A transição é idempotente.
+     */
+    void concluir(Long agendamentoId);
 }
