@@ -1,35 +1,16 @@
-
 package br.com.vet.faturamento.domain.repository;
 
-import br.com.vet.faturamento.domain.enums.StatusPagamento;
 import br.com.vet.faturamento.domain.model.Pagamento;
 import org.springframework.data.jpa.repository.JpaRepository;
-import org.springframework.data.jpa.repository.Query;
-import org.springframework.data.repository.query.Param;
 
-import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
 
 public interface PagamentoRepository extends JpaRepository<Pagamento, Long> {
 
-    List<Pagamento> findByAtendimentoIdOrderByRegistradoEmAsc(
-            Long atendimentoId
-    );
+    List<Pagamento> findByAtendimentoIdAndDeletadoEmIsNullOrderByDataHoraAsc(Long atendimentoId);
 
-    Optional<Pagamento> findByIdAndAtendimentoId(
-            Long id,
-            Long atendimentoId
-    );
+    Optional<Pagamento> findByIdAndAtendimentoIdAndDeletadoEmIsNull(Long id, Long atendimentoId);
 
-    @Query("""
-            SELECT COALESCE(SUM(p.valor), 0)
-            FROM Pagamento p
-            WHERE p.atendimentoId = :atendimentoId
-            AND p.status = :status
-            """)
-    BigDecimal somarPorAtendimentoEStatus(
-            @Param("atendimentoId") Long atendimentoId,
-            @Param("status") StatusPagamento status
-    );
+    boolean existsByAtendimentoIdAndDeletadoEmIsNull(Long atendimentoId);
 }
