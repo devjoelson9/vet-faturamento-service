@@ -1,118 +1,119 @@
-
 package br.com.vet.faturamento.application.gateway.impl;
 
 import br.com.vet.faturamento.application.exception.BusinessException;
+import br.com.vet.faturamento.application.exception.ResourceNotFoundException;
 import br.com.vet.faturamento.application.gateway.AgendamentoGateway;
-import jakarta.servlet.http.HttpServletRequest;
-import lombok.RequiredArgsConstructor;
+import br.com.vet.faturamento.infrastructure.security.AuthorizationHeaderProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
-import org.springframework.web.context.request.RequestContextHolder;
-import org.springframework.web.context.request.ServletRequestAttributes;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.util.Map;
-import java.util.Objects;
 
 @Component
-@RequiredArgsConstructor
 public class AgendamentoGatewayImpl implements AgendamentoGateway {
 
-    private final RestClient.Builder restClientBuilder;
+    private static final String AGENDADO = "AGENDADO";
+    private static final String AGUARDANDO_ATENDIMENTO = "AGUARDANDO_ATENDIMENTO";
+    private static final String ATENDIMENTO_REALIZADO = "ATENDIMENTO_REALIZADO";
+    private static final String CONCLUIDO = "CONCLUIDO";
+    private static final String CANCELADO = "CANCELADO";
 
-    @Value("${agendamento.service.url:}")
-    private String agendamentoServiceUrl;
+    private final RestClient restClient;
+    private final AuthorizationHeaderProvider authorizationHeaderProvider;
 
-    @Override
-    public void validarInicioAtendimento(
-            Long agendamentoId,
-            Long animalId,
-            Long veterinarioId
+    public AgendamentoGatewayImpl(
+            RestClient.Builder restClientBuilder,
+            @Value("${agendamento.service.url}") String baseUrl,
+            AuthorizationHeaderProvider authorizationHeaderProvider
     ) {
-        AgendamentoResponse response = restClient()
-                .get()
-                .uri("/api/v1/agendamentos/{id}", agendamentoId)
-                .header(HttpHeaders.AUTHORIZATION, obterToken())
-                .retrieve()
-                .body(AgendamentoResponse.class);
-
-        if (response == null) {
-            throw new BusinessException(
-                    "Não foi possível consultar o agendamento informado"
-            );
-        }
-
-        if (!Objects.equals(response.animalId(), animalId)) {
-            throw new BusinessException(
-                    "O animal do atendimento não corresponde ao agendamento"
-            );
-        }
-
-        if (!Objects.equals(response.veterinarioId(), veterinarioId)) {
-            throw new BusinessException(
-                    "O veterinário não corresponde ao agendamento"
-            );
-        }
-
-        if (!"AGUARDANDO_ATENDIMENTO".equals(response.status())) {
-            throw new BusinessException(
-                    "O agendamento não está aguardando atendimento"
-            );
-        }
+        this.restClient = restClientBuilder.baseUrl(baseUrl.replaceAll("/+$", "")).build();
+        this.authorizationHeaderProvider = authorizationHeaderProvider;
     }
 
     @Override
-    public void alterarStatus(Long agendamentoId, String novoStatus) {
-        restClient()
-                .patch()
-                .uri("/api/v1/agendamentos/{id}/status", agendamentoId)
-                .header(HttpHeaders.AUTHORIZATION, obterToken())
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("status", novoStatus))
-                .retrieve()
-                .toBodilessEntity();
-    }
+    public void concluir(Long agendamentoId) {
+        String status = buscarStatus(agendamentoId);
 
-    private RestClient restClient() {
-        if (agendamentoServiceUrl == null
-                || agendamentoServiceUrl.isBlank()) {
-            throw new BusinessException(
-                    "A URL do serviço de agendamentos não foi configurada"
-            );
+        if (CONCLUIDO.equals(status)) {
+            return;
+        }
+        if (CANCELADO.equals(status)) {
+            throw new BusinessException("Não é possível concluir um agendamento cancelado");
         }
 
-        return restClientBuilder
-                .baseUrl(agendamentoServiceUrl.replaceAll("/+$", ""))
-                .build();
-    }
-
-    private String obterToken() {
-        if (!(RequestContextHolder.getRequestAttributes()
-                instanceof ServletRequestAttributes attributes)) {
-            throw new BusinessException(
-                    "Não foi possível obter a requisição autenticada"
-            );
+        // Normaliza a máquina de estados: o pagamento pode chegar antes de o
+        // evento atendimento.realizado atualizar o agendamento.
+        if (AGENDADO.equals(status)) {
+            alterarStatus(agendamentoId, AGUARDANDO_ATENDIMENTO);
+            alterarStatus(agendamentoId, ATENDIMENTO_REALIZADO);
+        } else if (AGUARDANDO_ATENDIMENTO.equals(status)) {
+            alterarStatus(agendamentoId, ATENDIMENTO_REALIZADO);
         }
 
-        HttpServletRequest request = attributes.getRequest();
-        String authorization = request.getHeader(HttpHeaders.AUTHORIZATION);
-
-        if (authorization == null || !authorization.startsWith("Bearer ")) {
-            throw new BusinessException(
-                    "Token de autenticação não encontrado"
-            );
-        }
-
-        return authorization;
+        alterarStatus(agendamentoId, CONCLUIDO);
     }
 
-    private record AgendamentoResponse(
-            Long id,
-            Long animalId,
-            Long veterinarioId,
-            String status
-    ) {
+    private String buscarStatus(Long agendamentoId) {
+        try {
+            AgendamentoResponse response = restClient.get()
+                    .uri("/api/v1/agendamentos/{id}", agendamentoId)
+                    .headers(this::autenticar)
+                    .retrieve()
+                    .body(AgendamentoResponse.class);
+
+            if (response == null || response.status() == null) {
+                throw new BusinessException("Não foi possível consultar o agendamento " + agendamentoId);
+            }
+            return response.status();
+        } catch (RestClientResponseException exception) {
+            tratarErro(exception, agendamentoId);
+            throw new BusinessException("Falha ao consultar o serviço de agendamento");
+        } catch (ResourceAccessException exception) {
+            throw new BusinessException("Serviço de agendamento indisponível");
+        }
+    }
+
+    private void alterarStatus(Long agendamentoId, String novoStatus) {
+        try {
+            restClient.patch()
+                    .uri("/api/v1/agendamentos/{id}/status", agendamentoId)
+                    .headers(this::autenticar)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(Map.of("status", novoStatus))
+                    .retrieve()
+                    .toBodilessEntity();
+        } catch (RestClientResponseException exception) {
+            tratarErro(exception, agendamentoId);
+            throw new BusinessException(
+                    "Falha ao alterar o status do agendamento " + agendamentoId + " para " + novoStatus);
+        } catch (ResourceAccessException exception) {
+            throw new BusinessException("Serviço de agendamento indisponível");
+        }
+    }
+
+    private void tratarErro(RestClientResponseException exception, Long agendamentoId) {
+        int status = exception.getStatusCode().value();
+        if (status == 404) {
+            throw new ResourceNotFoundException("Agendamento não encontrado: " + agendamentoId);
+        }
+        if (status == 401 || status == 403) {
+            throw new AccessDeniedException("Acesso negado pelo serviço de agendamento");
+        }
+    }
+
+    private void autenticar(HttpHeaders headers) {
+        String authorization = authorizationHeaderProvider.current();
+        if (authorization != null) {
+            headers.set(HttpHeaders.AUTHORIZATION, authorization);
+        }
+    }
+
+    private record AgendamentoResponse(Long id, String status) {
     }
 }
